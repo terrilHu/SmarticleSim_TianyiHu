@@ -518,5 +518,10 @@ def build_from_initial_conditions(space: pymunk.Space, trial_data: dict) -> list
         sm  = make_candidate(space, mode="normal", body_params=geom)
         pos = pymunk.Vec2d(sm_data["pos"][0], sm_data["pos"][1])
         sm.set_folded_pose(pos, sm_data["angle"], sm_data["thL"], sm_data["thR"])
+        # Every robot is created at (0, 0) and only then moved, so without a
+        # reindex the BB tree holds n identical stale boxes and degenerates into
+        # a chain; at N=10000 inserting into it overflows the C stack.
+        for b in sm.bodies():
+            space.reindex_shapes_for_body(b)
         smarts.append(sm)
     return smarts
