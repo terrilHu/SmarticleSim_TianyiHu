@@ -56,6 +56,56 @@ def write_npz(path, pos, step0=0):
     np.savez_compressed(path, pos=pos, step0=np.int64(step0))
 
 
+def npz_member_shape(path, name):
+    """(shape, dtype) of one array in an .npz, read from its header only."""
+    import zipfile
+    with zipfile.ZipFile(path) as zf, zf.open(name + ".npy") as fh:
+        version = np.lib.format.read_magic(fh)
+        shape, _fortran, dtype = (np.lib.format.read_array_header_1_0(fh)
+                                  if version == (1, 0) else
+                                  np.lib.format.read_array_header_2_0(fh))
+    return tuple(shape), dtype
+
+
+def write_npz_streamed(path, arrays, scalars=None):
+    """
+    Write an .npz that np.load reads exactly like one from np.savez_compressed,
+    without ever holding a whole array: each array is written chunk by chunk.
+
+        arrays   [(name, shape, dtype, chunks)] -- chunks is an iterable of
+                 arrays along axis 0 whose lengths add up to shape[0]; a
+                 generator that loads one segment at a time keeps memory at
+                 one segment
+        scalars  {name: numpy scalar}, written whole
+
+    stitch.py uses this to join long chains (N=10000 x 500 s is ~3.6 GB of
+    float32 POS_ALL, too much to concatenate in memory twice).
+    """
+    import zipfile
+    tmp = str(path) + ".part"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+        for name, shape, dtype, chunks in arrays:
+            dtype = np.dtype(dtype)
+            shape = tuple(int(x) for x in shape)
+            with zf.open(name + ".npy", "w", force_zip64=True) as fh:
+                np.lib.format.write_array_header_1_0(
+                    fh, {"descr": np.lib.format.dtype_to_descr(dtype),
+                         "fortran_order": False, "shape": shape})
+                got = 0
+                for c in chunks:
+                    c = np.ascontiguousarray(c, dtype=dtype)
+                    if c.shape[1:] != shape[1:]:
+                        raise ValueError(f"{name}: chunk shape {c.shape} does not fit {shape}")
+                    fh.write(c.tobytes())
+                    got += len(c)
+                if got != shape[0]:
+                    raise ValueError(f"{name}: wrote {got} rows, header says {shape[0]}")
+        for name, val in (scalars or {}).items():
+            with zf.open(name + ".npy", "w") as fh:
+                np.lib.format.write_array(fh, np.asarray(val))
+    os.replace(tmp, path)
+
+
 def load_array(path):
     """
     (pos (frames, n, 3) float32, step0) from either format. For a CSV, the

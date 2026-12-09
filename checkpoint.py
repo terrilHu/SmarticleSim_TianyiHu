@@ -74,6 +74,50 @@ def checkpoint_name(k: int, t: float) -> str:
 # Serialisation
 # =============================================================================
 
+# ── pymunk's contact pickling is quadratic; make it linear ─────────────────
+# pymunk 7.1 Space.__getstate__ pickles every cached contact (arbiter) with
+# arbiter._arbiter_to_dict(arb, space), which rebuilds a {cdata: shape} table
+# over *all* bodies and shapes of the space for each contact just to look up
+# the arbiter's two shapes. At N=10000 (30849 shapes, ~13000 contacts) one
+# checkpoint took 130 s to pickle; at t = 0, with no contacts yet, 2 s.
+#
+# While dumps_world runs, the table is built once per space, and pymunk's own
+# function is handed a stand-in "space" that lists just the arbiter's two
+# shapes. It still writes every field itself, and it finds the same two shape
+# objects, so the pickle is byte-for-byte what the unpatched code writes
+# (checked on an N=10000 checkpoint). Outside dumps_world nothing changes.
+_ARB_TABLES = None          # {id(space): {shape._shape: shape}} during dumps_world
+
+
+class _ArbiterSpaceView:
+    __slots__ = ("shapes", "bodies")
+
+    def __init__(self, shapes):
+        self.shapes = shapes
+        self.bodies = ()    # pymunk builds a body table too but never reads it
+
+
+def _install_fast_arbiter_pickle():
+    import pymunk.space as _pspace
+    orig = getattr(_pspace, "_arbiter_to_dict", None)
+    if orig is None or getattr(orig, "_smarticle_fast", False):
+        return
+
+    def fast(_arbiter, space):
+        if _ARB_TABLES is None:
+            return orig(_arbiter, space)
+        table = _ARB_TABLES.get(id(space))
+        if table is None:
+            table = _ARB_TABLES[id(space)] = {s._shape: s for s in space.shapes}
+        return orig(_arbiter, _ArbiterSpaceView((table[_arbiter.a], table[_arbiter.b])))
+
+    fast._smarticle_fast = True
+    _pspace._arbiter_to_dict = fast
+
+
+_install_fast_arbiter_pickle()
+
+
 def dumps_world(bundle: dict) -> bytes:
     """
     Pickle a world bundle.
@@ -86,15 +130,18 @@ def dumps_world(bundle: dict) -> bytes:
     The marker-colour function (phase_color_fn, used by 9YZ switches) is
     detached the same way and re-bound by the runner.
     """
+    global _ARB_TABLES
     gc = bundle.get("gait_ctl")
     cb = getattr(gc, "callback", None)
     pc = getattr(gc, "phase_color_fn", None)
     if gc is not None:
         gc.callback = None
         gc.phase_color_fn = None
+    _ARB_TABLES = {}
     try:
         return pickle.dumps(bundle, protocol=pickle.HIGHEST_PROTOCOL)
     finally:
+        _ARB_TABLES = None
         if gc is not None:
             gc.callback = cb
             gc.phase_color_fn = pc

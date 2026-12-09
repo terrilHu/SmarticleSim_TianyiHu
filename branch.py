@@ -7,6 +7,12 @@ strategy ("real-time control", done after the fact).
     python branch.py <folder> --at-step 2538 --cmd "a-862" --controller none
     python branch.py <folder> --at-sim 150.5 --cmd-a-fraction 0.12
     python branch.py <folder> --at 120 --spec '{"max_dist": 115.5, ...}' --until 300
+    python branch.py <folder> --continue --until 200
+
+--continue changes nothing and carries the run on from its last recorded Step
+(or --at*) to --until: one long run split into segments, each in its own
+process so only one segment's records are ever in memory. segmented_run.py
+drives a whole run this way.
 
 The folder is a trial folder from a run made with CHECKPOINT_ENABLED = True
 (it has a checkpoints/ subfolder), or a branch folder made by this script, so
@@ -204,7 +210,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder", help="trial folder (with checkpoints/) or branch folder")
-    at = ap.add_mutually_exclusive_group(required=True)
+    at = ap.add_mutually_exclusive_group()
     at.add_argument("--at", type=float, help="branch time, seconds on the recorded axis")
     at.add_argument("--at-sim", type=float, help="branch time, simulation seconds "
                                                 "(the time in snapshot file names)")
@@ -236,16 +242,32 @@ def main(argv=None):
     ap.add_argument("--name", default="", help="suffix for the branch folder name")
     ap.add_argument("--no-verify", action="store_true",
                     help="skip checking the replayed frame against the parent's POS_ALL")
+    ap.add_argument("--continue", dest="cont", action="store_true",
+                    help="change nothing: carry the run on to --until (a later segment "
+                         "of one long run, see segmented_run.py). Without --at* it "
+                         "starts at the folder's last recorded Step")
     args = ap.parse_args(argv)
+
+    if args.cont:
+        if (args.config or args.spec or args.controller or args.cmd
+                or args.cmd_a_fraction is not None or args.cmd_a is not None
+                or args.cmd_b is not None or args.redraw or args.fresh_state
+                or args.seed is not None):
+            ap.error("--continue changes nothing; it only goes with --at*, --until, "
+                     "--name, --no-verify and the snapshot options")
+        if args.until is None:
+            ap.error("--continue needs --until")
+    elif args.at is None and args.at_sim is None and args.at_step is None:
+        ap.error("one of --at, --at-sim, --at-step is required (or --continue)")
 
     if args.config and (args.spec or args.controller or args.cmd_a_fraction is not None
                         or args.cmd_a is not None or args.cmd_b is not None):
         ap.error("--config already sets the strategy, controller and command mix; "
                  "only --cmd, --until, --seed, --redraw, --fresh-state go with it")
-    if (not args.config and args.spec is None and args.cmd is None
+    if (not args.cont and not args.config and args.spec is None and args.cmd is None
             and args.controller is None and args.cmd_a_fraction is None):
         ap.error("nothing to change: give --config, --spec, --cmd, --controller "
-                 "and/or --cmd-a-fraction")
+                 "and/or --cmd-a-fraction (or --continue to carry the run on unchanged)")
     if args.cmd_a_fraction is not None and not 0.0 <= args.cmd_a_fraction <= 1.0:
         ap.error("--cmd-a-fraction must be between 0 and 1")
     if (not args.config and args.cmd_a_fraction is None
@@ -285,6 +307,11 @@ def main(argv=None):
     fps = float(cfg.RENDER_FPS_HEADLESS)        # one recorded frame per render frame
     if args.at_step is not None:
         s = int(args.at_step)
+    elif args.at is None and args.at_sim is None:            # --continue from the end
+        own = ckpt.list_checkpoints(folder)
+        if not own:
+            sys.exit(f"no checkpoints in {folder}")
+        s = max(m["n_rec"] for m in own) - 1
     elif args.at is not None:
         s = int(round(args.at * fps))
     else:
@@ -565,7 +592,8 @@ def main(argv=None):
         "t_sim": t_star, "t_rel": t_rel, "t_rec0": t_rec0, "fps": fps,
         "from_checkpoint": os.path.relpath(base["path"], bdir),
         "replayed_frames": replay_frames, "replay_verified": verified,
-        "intervention": {"config": plan.get("_config"), "spec": spec,
+        "intervention": {"continue": bool(args.cont),
+                         "config": plan.get("_config"), "spec": spec,
                          "cmd": args.cmd, "cmd_queued": queued,
                          "cmd_a_fraction": frac, "controller": controller,
                          "switch_mode": plan["switch_mode"],

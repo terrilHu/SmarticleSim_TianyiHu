@@ -68,6 +68,8 @@ def describe_intervention(iv, short=False):
     """One line for a segment: 'recorded', or what its branch changed."""
     if iv is None:
         return "recorded"
+    if iv.get("continue"):
+        return "continued"
     parts = []
     conf = iv.get("config")
     if conf:
@@ -288,58 +290,98 @@ def main(argv=None):
         bounds.append((lo, hi))
 
     # ── POS_ALL ──────────────────────────────────────────────────────────────
-    parts = []
+    # Written one segment at a time, so memory stays at one segment however
+    # long the chain is (N=10000 x 500 s would be ~3.6 GB of float32 to hold,
+    # and twice that while concatenating). Pass 1 reads only the npz headers
+    # to size the output; pass 2 loads, slices and writes each segment.
+    cuts = []                                   # (path, a, b) rows of each file
+    n = None
     for (f, bj), (lo, hi) in zip(segs, bounds):
         path = pos_all_io.find_pos_all(f)
         if path is None:
             sys.exit(f"no POS_ALL in {f}")
-        print(f"[stitch] reading {path}")
-        pos, s0 = pos_all_io.load_array(path)
+        if path.endswith(".npz"):
+            (n_rows, n_here, _), _dt = pos_all_io.npz_member_shape(path, "pos")
+            with np.load(path) as z:
+                s0 = int(z["step0"])
+        else:                                   # a CSV root: load once to size it
+            _pos, s0 = pos_all_io.load_array(path)
+            n_rows, n_here = _pos.shape[:2]
+            del _pos
+        n = n_here if n is None else n
+        if n_here != n:
+            sys.exit(f"{path} has {n_here} robots, the chain has {n}")
         a = lo - s0
-        b = (hi - s0 + 1) if hi is not None else len(pos)
+        b = (hi - s0 + 1) if hi is not None else n_rows
         if a != 0 and bj is not None:
             sys.exit(f"{path} starts at Step {s0}, expected {lo}")
-        if b > len(pos) or b <= a:
-            sys.exit(f"{path} has Steps {s0}..{s0 + len(pos) - 1}, need {lo}..{hi}")
-        parts.append(pos[a:b])
-    pos = np.concatenate(parts)
-    n_frames, n = pos.shape[:2]
+        if b > n_rows or b <= a:
+            sys.exit(f"{path} has Steps {s0}..{s0 + n_rows - 1}, need {lo}..{hi}")
+        cuts.append((path, a, b))
+    n_frames = sum(b - a for _, a, b in cuts)
+
+    def pos_chunks():
+        for path, a, b in cuts:
+            print(f"[stitch] reading {path}", flush=True)
+            pos, _ = pos_all_io.load_array(path)
+            yield pos[a:b]
+            del pos
+
     if args.csv:
-        with open(prefix + "_POS_ALL.csv", "w", newline="") as fh:
-            fh.write("Step,Agent_ID,X,Y,Theta\r\n")
-            for s in range(0, n_frames, 2000):
-                blk = pos[s:s + 2000]
-                fh.write("".join(
-                    f"{s + i},{j + 1},{r[0]:.4f},{r[1]:.4f},{r[2]:.4f}\r\n"
-                    for i, fr in enumerate(blk) for j, r in enumerate(fr)))
         pos_path = prefix + "_POS_ALL.csv"
+        with open(pos_path, "w", newline="") as fh:
+            fh.write("Step,Agent_ID,X,Y,Theta\r\n")
+            step = 0
+            for part in pos_chunks():
+                for s in range(0, len(part), 2000):
+                    blk = part[s:s + 2000]
+                    fh.write("".join(
+                        f"{step + s + i},{j + 1},{r[0]:.4f},{r[1]:.4f},{r[2]:.4f}\r\n"
+                        for i, fr in enumerate(blk) for j, r in enumerate(fr)))
+                step += len(part)
     else:
         pos_path = prefix + "_POS_ALL.npz"
-        pos_all_io.write_npz(pos_path, pos, step0=0)
+        pos_all_io.write_npz_streamed(
+            pos_path, [("pos", (n_frames, n, 3), np.float32, pos_chunks())],
+            scalars={"step0": np.int64(0)})
     print(f"[stitch] POS_ALL: {n_frames} frames x {n} robots -> {pos_path}")
 
     # ── Render state ─────────────────────────────────────────────────────────
     # Render frame r is Step r*stride. Each file starts at render_first
-    # (0 for the root).
-    arms, ring, fps, stride = [], [], None, None
+    # (0 for the root). Streamed like POS_ALL: arms first, then the ring.
+    rcuts, fps, stride, rshape = [], None, None, {}
     for (f, bj), (lo, hi) in zip(segs, bounds):
         p = one(f, "_render.npz")
         if p is None:
-            arms = None
+            rcuts = None
             print(f"[stitch] no render state in {f}; skipping render.npz")
             break
         with np.load(p) as z:
             fps    = float(z["fps"]) if fps is None else fps
             stride = int(z["stride"]) if stride is None else stride
-            r0 = 0 if bj is None else int(bj["render_first"])
-            r_lo = math.ceil(lo / stride)
-            r_hi = (hi // stride) if hi is not None else r0 + len(z["arms"]) - 1
-            arms.append(z["arms"][r_lo - r0:r_hi - r0 + 1])
-            ring.append(z["ring"][r_lo - r0:r_hi - r0 + 1])
-    if arms:
-        np.savez_compressed(prefix + "_render.npz",
-                            arms=np.concatenate(arms), ring=np.concatenate(ring),
-                            fps=np.float32(fps), stride=np.int32(stride))
+        (n_arm_rows, *arm_tail), arm_dt = pos_all_io.npz_member_shape(p, "arms")
+        (_, *ring_tail), ring_dt = pos_all_io.npz_member_shape(p, "ring")
+        rshape.setdefault("arms", (tuple(arm_tail), arm_dt))
+        rshape.setdefault("ring", (tuple(ring_tail), ring_dt))
+        r0 = 0 if bj is None else int(bj["render_first"])
+        r_lo = math.ceil(lo / stride)
+        r_hi = (hi // stride) if hi is not None else r0 + n_arm_rows - 1
+        # clamped the way a slice would clamp, so the header count is exact
+        a = min(max(0, r_lo - r0), n_arm_rows)
+        rcuts.append((p, a, max(a, min(r_hi - r0 + 1, n_arm_rows))))
+    if rcuts:
+        n_render = sum(b - a for _, a, b in rcuts)
+
+        def render_chunks(key):
+            for p, a, b in rcuts:
+                with np.load(p) as z:
+                    yield z[key][a:b]
+
+        pos_all_io.write_npz_streamed(
+            prefix + "_render.npz",
+            [(k, (n_render, *rshape[k][0]), rshape[k][1], render_chunks(k))
+             for k in ("arms", "ring")],
+            scalars={"fps": np.float32(fps), "stride": np.int32(stride)})
 
     # ── Time-keyed tables ────────────────────────────────────────────────────
     # gait_log time is on the recorded axis (t_rel); coverage time is raw sim
