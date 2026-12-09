@@ -25,6 +25,11 @@ The result reads like any trial: batch_group_plots, group_persistence and
 render_trial take the folder directly. Legacy pair-metric files (_impacts,
 _GRs*) are not stitched.
 
+    snapshots/               the chain's snapshots in time order (the root run's
+                             up to the first branch point, then each branch's
+                             from its branch point on), snapshots.csv as the
+                             index, snapshots_sheet.png as a contact sheet
+
 Default output folder: <leaf>/stitched/.
 """
 
@@ -32,6 +37,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -58,6 +64,188 @@ def chain(leaf):
     return out[::-1]
 
 
+def describe_intervention(iv, short=False):
+    """One line for a segment: 'recorded', or what its branch changed."""
+    if iv is None:
+        return "recorded"
+    parts = []
+    conf = iv.get("config")
+    if conf:
+        parts.append(f"config {os.path.splitext(os.path.basename(conf['file']))[0]}")
+    fr = iv.get("cmd_a_fraction")
+    if fr:
+        parts.append(f"CMD_A_FRACTION {fr['fraction']:g} ({fr['cmd_a']:+d}: "
+                     f"{fr['a_before']}->{fr['a_after']})")
+    if iv.get("spec") is not None:
+        roles = [r.get("selector", "?") for r in (iv["spec"].get("roles") or [])]
+        parts.append("strategy" + (f" [{', '.join(roles)}]" if roles else ""))
+    if iv.get("controller") and str(iv["controller"]).lower() == "none":
+        parts.append("control off")
+    if iv.get("cmd"):
+        parts.append(f"cmd {iv['cmd']}")
+    if iv.get("switch_mode"):
+        parts.append(f"switch {iv['switch_mode']}")
+    if short and conf:
+        parts = parts[:2]
+    return ", ".join(parts) or "branch"
+
+
+# =============================================================================
+# Snapshots
+# =============================================================================
+
+_ROOT_SNAP = re.compile(r"snapshot_(\d+)of(\d+)_t([0-9.]+)s\.png$")
+_BR_SNAP   = re.compile(r"snapshot_t([0-9.]+)s(_branchpoint)?\.png$")
+
+
+def find_root_snapshots(root_dir, tid, given=None):
+    """
+    The root run's snapshot folder. A run writes it next to its video, under
+    videos/<experiment name>/ relative to the directory it was started from
+    (the code directory when launched by experiments.py), not in the data
+    folder -- so look in the likely places.
+    """
+    if given:
+        return given if os.path.isdir(given) else None
+    exp = os.path.basename(os.path.dirname(root_dir))
+    sub = os.path.join("videos", exp, f"trial_{tid:04d}_snapshots")
+    up1 = os.path.dirname(os.path.dirname(root_dir))
+    for base in (HERE, os.getcwd(), up1, os.path.dirname(up1)):
+        p = os.path.join(base, sub)
+        if os.path.isdir(p):
+            return p
+    return None
+
+
+def collect_snapshots(segs, out, tid, leaf_bj, root_snap_dir=None, sheet_cols=4):
+    """
+    One time-ordered snapshot set for the chain, in <out>/snapshots/:
+
+        NN_t<sim>s_<segment>[_branchpoint].png   copies, in time order
+        snapshots.csv                            time (sim and recorded),
+                                                 segment, kind, source file
+        snapshots_sheet.png                      contact sheet
+
+    Each segment contributes the snapshots inside its own time span -- the
+    root up to the first branch point, each branch from its branch point to
+    the next -- so the set shows what actually happened along this chain.
+    """
+    fps = float(leaf_bj["fps"])
+    t_rec0 = float(leaf_bj["t_rec0"])
+    half = 0.5 / fps
+    entries = []
+    for i, (f, bj) in enumerate(segs):
+        lo = None if bj is None else float(bj["t_sim"])
+        hi = float(segs[i + 1][1]["t_sim"]) if i + 1 < len(segs) else None
+        if bj is None:
+            d = find_root_snapshots(f, tid, root_snap_dir)
+            label, desc = "root", "recorded"
+            if d is None:
+                print("[stitch] [WARN] root run's snapshots not found (it may not have "
+                      "taken any); pass --root-snapshots to include them")
+                continue
+            files = [(m, n) for n in os.listdir(d) for m in [_ROOT_SNAP.match(n)] if m]
+            got = [(float(m.group(3)), "grid", os.path.join(d, n)) for m, n in files]
+        else:
+            d = os.path.join(f, (bj.get("snapshots") or {}).get("dir", "snapshots"))
+            label = os.path.basename(f)[:4]
+            desc = describe_intervention(bj["intervention"], short=True)
+            if not os.path.isdir(d):
+                print(f"[stitch] [WARN] {os.path.basename(f)} has no snapshots")
+                continue
+            got = []
+            for n in os.listdir(d):
+                m = _BR_SNAP.match(n)
+                if m:
+                    got.append((float(m.group(1)),
+                                "branchpoint" if m.group(2) else "grid", os.path.join(d, n)))
+            if not any(k == "branchpoint" for _, k, _ in got):
+                print(f"[stitch] [WARN] {os.path.basename(f)}: no branch-point snapshot")
+        for t, kind, p in got:
+            if lo is not None and t < lo - half:
+                continue
+            if hi is not None and t > hi - half:
+                continue                 # the next segment's branch point covers it
+            entries.append({"t_sim": t, "t_rel": t - t_rec0, "segment": label,
+                            "desc": desc, "kind": kind, "source": p})
+    if not entries:
+        print("[stitch] no snapshots to collect")
+        return
+    entries.sort(key=lambda e: (e["t_sim"], e["kind"] != "branchpoint"))
+
+    sdir = os.path.join(out, "snapshots")
+    if os.path.isdir(sdir):
+        shutil.rmtree(sdir)
+    os.makedirs(sdir)
+    for i, e in enumerate(entries):
+        name = (f"{i:02d}_t{e['t_sim']:07.2f}s_{e['segment']}"
+                + ("_branchpoint" if e["kind"] == "branchpoint" else "") + ".png")
+        shutil.copy2(e["source"], os.path.join(sdir, name))
+        e["file"] = name
+    pd.DataFrame(entries)[["file", "t_sim", "t_rel", "segment", "kind", "desc", "source"]] \
+        .round({"t_sim": 4, "t_rel": 4}) \
+        .to_csv(os.path.join(sdir, "snapshots.csv"), index=False)
+    print(f"[stitch] {len(entries)} snapshots -> {sdir}")
+    if sheet_cols:
+        contact_sheet(entries, sdir, sheet_cols)
+
+
+def contact_sheet(entries, sdir, cols, thumb_w=520):
+    """A grid of the snapshots, captioned with time and segment; a coloured
+    frame per segment, and a thick one on each branch point."""
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    import pygame
+    pygame.init()
+    font = pygame.font.Font(None, 26)
+    palette = [(120, 120, 120), (31, 119, 180), (255, 127, 14), (44, 160, 44),
+               (214, 39, 40), (148, 103, 189), (140, 86, 75), (227, 119, 194)]
+    # One crop for every thumbnail -- the union of what is drawn in any of
+    # them -- so the arena keeps the same scale and position across the sheet.
+    imgs = [pygame.image.load(e["source"]) for e in entries]
+    box = None
+    for img in imgs:
+        a = pygame.surfarray.pixels3d(img)
+        ink = np.argwhere((a < 245).any(axis=2))
+        del a
+        if len(ink):
+            (x0, y0), (x1, y1) = ink.min(0), ink.max(0)
+            box = (x0, y0, x1, y1) if box is None else (
+                min(box[0], x0), min(box[1], y0), max(box[2], x1), max(box[3], y1))
+    if box is not None and len({img.get_size() for img in imgs}) == 1:
+        m = 10
+        W, H = imgs[0].get_size()
+        r = pygame.Rect(max(0, box[0] - m), max(0, box[1] - m), 0, 0)
+        r.width = min(W, box[2] + m + 1) - r.x
+        r.height = min(H, box[3] + m + 1) - r.y
+        imgs = [img.subsurface(r).copy() for img in imgs]
+
+    seg_color, thumbs = {}, []
+    for e, img in zip(entries, imgs):
+        w, h = img.get_size()
+        th = max(1, round(h * thumb_w / w))
+        thumbs.append(pygame.transform.smoothscale(img, (thumb_w, th)))
+        seg_color.setdefault(e["segment"], palette[len(seg_color) % len(palette)])
+    cap_h, pad = 56, 12
+    cell_h = max(t.get_height() for t in thumbs) + cap_h
+    rows = math.ceil(len(thumbs) / cols)
+    sheet = pygame.Surface((pad + cols * (thumb_w + pad), pad + rows * (cell_h + pad)))
+    sheet.fill((255, 255, 255))
+    for i, (e, t) in enumerate(zip(entries, thumbs)):
+        x = pad + (i % cols) * (thumb_w + pad)
+        y = pad + (i // cols) * (cell_h + pad)
+        col = seg_color[e["segment"]]
+        bp = e["kind"] == "branchpoint"
+        sheet.blit(font.render(f"t = {e['t_rel']:.1f} s" + ("   branch point" if bp else ""),
+                               True, col if bp else (20, 20, 20)), (x, y + 4))
+        sheet.blit(font.render(f"{e['segment']}: {e['desc']}"[:52], True, col), (x, y + 28))
+        sheet.blit(t, (x, y + cap_h))
+        pygame.draw.rect(sheet, col, (x - 2, y + cap_h - 2, thumb_w + 4, t.get_height() + 4),
+                         6 if bp else 2)
+    path = os.path.join(sdir, "snapshots_sheet.png")
+    pygame.image.save(sheet, path)
+    print(f"[stitch] contact sheet -> {path}")
+
+
 def one(folder, suffix):
     hits = [os.path.join(folder, n) for n in sorted(os.listdir(folder))
             if n.startswith("trial_") and n.endswith(suffix)]
@@ -69,6 +257,13 @@ def main(argv=None):
     ap.add_argument("leaf", help="branch folder (the last segment)")
     ap.add_argument("--out", default=None, help="output folder (default <leaf>/stitched)")
     ap.add_argument("--csv", action="store_true", help="write POS_ALL as CSV instead of npz")
+    ap.add_argument("--no-snapshots", action="store_true",
+                    help="do not collect the segments' snapshots")
+    ap.add_argument("--root-snapshots", default=None,
+                    help="the root run's trial_XXXX_snapshots folder, if not found "
+                         "under videos/<experiment>/")
+    ap.add_argument("--sheet-cols", type=int, default=4,
+                    help="columns of the snapshot contact sheet (0 = no sheet)")
     ap.add_argument("--render", nargs=argparse.REMAINDER, default=None,
                     help="then run analysis/render_trial.py on the result; "
                          "anything after --render is passed through to it")
@@ -225,17 +420,13 @@ def main(argv=None):
                    "segments": seg_rec}, fh, indent=2, default=str)
     print(f"[stitch] {len(segs)} segments -> {out}")
     for s in seg_rec:
-        iv = s["intervention"]
-        what = "recorded" if iv is None else ", ".join(
-            f"{k}={'<spec>' if k == 'spec' else v}" for k, v in iv.items()
-            if k in ("spec", "cmd", "controller") and v)
-        fr = (iv or {}).get("cmd_a_fraction")
-        if fr:
-            what = ", ".join(x for x in (
-                f"CMD_A_FRACTION={fr['fraction']} ({fr['cmd_a']:+d}: "
-                f"{fr['a_before']}->{fr['a_after']})", what) if x)
         print(f"         Steps {s['steps'][0]:>6}..{s['steps'][1]:<6} "
-              f"t {s['t_rel'][0]:8.3f}..{s['t_rel'][1]:8.3f}  {what}")
+              f"t {s['t_rel'][0]:8.3f}..{s['t_rel'][1]:8.3f}  "
+              f"{describe_intervention(s['intervention'])}")
+
+    if not args.no_snapshots:
+        collect_snapshots(segs, out, tid, leaf_bj, args.root_snapshots,
+                          sheet_cols=args.sheet_cols)
 
     if args.render is not None:
         cmd = [sys.executable, os.path.join(HERE, "analysis", "render_trial.py"), out] + args.render

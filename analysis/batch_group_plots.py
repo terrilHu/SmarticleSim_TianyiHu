@@ -697,7 +697,8 @@ def describe_command(cmd):
 
     The X digit (initial phase) is part of the label even though it rarely
     matters, because without it 832 and 32 both read "45deg 1Hz" and the legend
-    grows two rows that look identical. X=0 means a random initial phase.
+    grows two rows that look identical. X=0 means a random initial phase;
+    X=9 a phase re-drawn at the switch.
     """
     try:
         from gait import AMPLI_TABLE, FREQ_TABLE
@@ -708,7 +709,7 @@ def describe_command(cmd):
             return str(c)
         deg = round(np.degrees(AMPLI_TABLE[y - 1]))
         return (f"{c:+d}  {deg:g}° {FREQ_TABLE[z - 1]:g}Hz "
-                + (f"ph{x}" if x else "ph-rnd")
+                + ("ph-redraw" if x == 9 else f"ph{x}" if x else "ph-rnd")
                 + (" anti" if c < 0 else ""))
     except Exception:
         return str(cmd)

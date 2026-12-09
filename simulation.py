@@ -367,6 +367,7 @@ class TrialRunner:
             callback=gait_callback,
             verbose=self.runtime_gait_on and bool(
                 getattr(cfg, "RUNTIME_GAIT_VERBOSE", False)),
+            rephase_seed=getattr(cfg, "RUNTIME_GAIT_REPHASE_SEED", None),
             center=(float(center.x), float(center.y)),
             ctx={"trial_id": trial_id, "n": len(smarticles),
                  "center": (float(center.x), float(center.y)),
@@ -472,6 +473,7 @@ class TrialRunner:
         # The callback is detached when pickled; re-resolve it from config.
         self.runtime_gait_on, cb = self._resolve_gait_callback()
         self.gait_ctl.callback = cb
+        self.gait_ctl.phase_color_fn = _phase_to_color   # detached the same way
 
     def _bind(self):
         """Derive the hot-loop handles from the current world objects."""
@@ -532,6 +534,11 @@ class TrialRunner:
         self.snap_dir = os.path.join(self.video_dir, f"trial_{trial_id:04d}_snapshots")
         if self.snap_n:
             os.makedirs(self.snap_dir, exist_ok=True)
+        # Alternative to the SNAPSHOT_DIVISIONS grid: explicit sim times, set by
+        # a caller (branch.py) after construction. Files are named by time only,
+        # snapshot_t<sim>s.png. Not world state: a branch sets it after replay.
+        self.snap_times = None
+        self.snap_j     = 0
 
         # ── Data containers ───────────────────────────────────────────────────
         self.ORDs, self.ORDs_abs, self.ORD_diffs, self.ORD_diffs_abs = [], [], [], []
@@ -665,6 +672,7 @@ class TrialRunner:
         recorder_orig = self.recorder_orig
         orig_surf    = self.orig_surf
         snap_n, snap_dir = self.snap_n, self.snap_dir
+        snap_times, snap_j = self.snap_times, self.snap_j
         runtime_gait_on  = self.runtime_gait_on
         gait_poll_every  = max(1, int(getattr(cfg, "RUNTIME_GAIT_POLL_EVERY", 1)))
         _draw_frame  = self._draw_frame
@@ -861,6 +869,14 @@ class TrialRunner:
                             snap_dir,
                             f"snapshot_{snap_k:03d}of{snap_n:03d}_t{t:.2f}s.png"))
                         snap_k += 1
+                if snap_times:
+                    _half_frame = 0.5 * steps_per_frame * dt
+                    while (snap_j < len(snap_times)
+                           and t >= snap_times[snap_j] - _half_frame):
+                        _draw_frame()
+                        pygame.image.save(orig_surf, os.path.join(
+                            snap_dir, f"snapshot_t{t:.2f}s.png"))
+                        snap_j += 1
                 frame_i += 1
 
             # ── Runtime gait control ──────────────────────────────────────────
@@ -885,6 +901,7 @@ class TrialRunner:
 
         self.t, self.frame_i, self.poll_i = t, frame_i, poll_i
         self.snap_k, self.snap_t0         = snap_k, snap_t0
+        self.snap_j                       = snap_j
         self.jam_time, self.running       = jam_time, running
 
     def n_recorded(self) -> int:

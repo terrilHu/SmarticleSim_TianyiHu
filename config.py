@@ -274,7 +274,9 @@ random.shuffle(BODY_ASSIGNMENT)
 
 # Per-robot command array; length must equal N_SMARTICLES.
 # Each entry is a signed 3-digit integer ±XYZ where:
-#   X (hundreds, 0-8) : initial phase  — 0 = random, 1-8 from table
+#   X (hundreds, 0-9) : initial phase  — 0 = random, 1-8 from table,
+#                       9 = random; as a RUNTIME command 9 re-draws the phase
+#                       (0-8 at runtime keep it: see RUNTIME_GAIT_REPHASE_SEED)
 #   Y (tens,     1-6) : amplitude      — lookup table index
 #   Z (units,    1-9) : frequency      — lookup table index
 #   sign (+)          : both joints same phase
@@ -325,6 +327,14 @@ RUNTIME_GAIT_SWITCH_MODE = "zero_phase"  # "zero_phase" (continuous) | "immediat
 # to a gait rejoins exactly its original phase.  "zero_phase" re-anchors the
 # phase at every switch and drifts.  See gait.py.
 RUNTIME_GAIT_VERBOSE     = False         # log every applied switch
+# A runtime command's X digit is ignored -- the robot keeps its phase, so a
+# synchronised swarm stays synchronised -- except X = 9: "934" means gait 34
+# with a freshly drawn random phase (e.g. "a934" desynchronises everyone; the
+# arms pause < 1 gait period at 0 to keep the angle continuous). A re-drawn
+# robot is put back on a table phase by its next X = 1-8 command ("a834"
+# re-synchronises a run that started on 834); X = 0 keeps the random phase.
+# Seed of the draws; None = from the OS. Runs without a 9YZ are unaffected.
+RUNTIME_GAIT_REPHASE_SEED = None
 
 # For "gait_control:script": (seconds, "command text"), syntax table in gait.py.
 #   a/all/*  everyone    even/odd  by parity    3,7,12  those    0..4  a range

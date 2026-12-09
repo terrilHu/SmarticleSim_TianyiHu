@@ -82,16 +82,22 @@ def dumps_world(bundle: dict) -> bytes:
     is resolved from config ("module:function") when the runner is built or
     resumed, and pickling it by reference would tie the checkpoint to whatever
     module happened to be __main__ when it was written.
+
+    The marker-colour function (phase_color_fn, used by 9YZ switches) is
+    detached the same way and re-bound by the runner.
     """
     gc = bundle.get("gait_ctl")
     cb = getattr(gc, "callback", None)
+    pc = getattr(gc, "phase_color_fn", None)
     if gc is not None:
         gc.callback = None
+        gc.phase_color_fn = None
     try:
         return pickle.dumps(bundle, protocol=pickle.HIGHEST_PROTOCOL)
     finally:
         if gc is not None:
             gc.callback = cb
+            gc.phase_color_fn = pc
 
 
 def loads_world(raw: bytes) -> dict:

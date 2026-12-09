@@ -29,6 +29,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib import patheffects
 from matplotlib.patches import Rectangle
 
 # gait.py (the amplitude / frequency tables) lives one level up.
@@ -67,9 +68,8 @@ ORANGE = ["#ffd5c6", "#ffbfa8", "#ffa98a", "#f8946f", "#f37e52", "#eb6834",
           "#da5821", "#c94908", "#b43f01", "#9e3703", "#8a2e01", "#752601",
           "#611e01"]
 CMAP_ORANGE = LinearSegmentedColormap.from_list("seq_orange", ORANGE)
-# Gap between the value and its +-SEM inside a cell, in font heights. At 0.8
-# the two lines touched; 1.3 keeps them apart and still well inside a cell.
-CELL_LINESPACING = 1.3
+# Gap between the value and its +-SEM inside a cell, in font heights: at 0.8
+# the two lines touched. Set with FS_CELL below.
 # Gaits the pilot kept although the delivered amplitude missed the commanded
 # one by a little more than its 5% limit (measured in the pilot), keyed by the
 # gait digits (Y, Z) of aXYZ, so every phase slot of the table is covered. They
@@ -89,6 +89,15 @@ CBAR_BOX = (562.08, 109.0, 19.2, 378.2)
 NOTE_Y = (6.9, 23.7, 34.4)                   # baselines of the note lines
 TITLE_Y = 62.1
 FS_TEXT, FS_TITLE, FS_NOTE = 13, 12, 8.5
+# Value + SEM inside a cell (a cell is ~85 x 56 pt on this page; 20 pt is about
+# the largest that fits).
+FS_CELL = 17
+CELL_LINESPACING = 1.2
+# Tick labels of the heat map axes and the colourbar.
+FS_TICK = 17
+# Cells that carry their value + SEM, as (amplitude deg, frequency Hz); None =
+# every measured cell. --annotate sets it.
+ANNOTATE = None
 
 
 def hatch_note():
@@ -150,6 +159,7 @@ def heatmap(df, value_col, sem_col, title, cbar_label, note, path,
         for j in range(len(amps)):
             if np.isnan(V[i, j]):
                 continue
+            label = ANNOTATE is None or (amps[j], freqs[i]) in ANNOTATE
             # Whichever ink has the higher WCAG contrast on this fill. A fixed
             # cut on gamma-encoded luminance put white on mid orange at ~2.5:1.
             rgb = np.asarray(im.cmap(im.norm(V[i, j]))[:3])
@@ -164,19 +174,30 @@ def heatmap(df, value_col, sem_col, title, cbar_label, note, path,
                 ax.add_patch(Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False,
                                        hatch="//", lw=0, zorder=2,
                                        edgecolor=(*matplotlib.colors.to_rgb(col), 0.4)))
+            if not label:
+                continue
             sd = digits + 1 if sem_digits is None else sem_digits
-            ax.text(j, i, f"{V[i, j]:.{digits}f}{mark}\n±{S[i, j]:.{sd}f}",
-                    ha="center", va="center", fontsize=FS_TEXT, color=col,
-                    linespacing=CELL_LINESPACING, zorder=3,
-                    # keep the hatch off the digits: a patch of the cell's own fill
-                    bbox=(dict(facecolor=rgb, edgecolor="none", pad=2.0)
-                          if hatch[i, j] else None))
+            txt = f"{V[i, j]:.{digits}f}{mark}\n±{S[i, j]:.{sd}f}"
+            kw = dict(ha="center", va="center", fontsize=FS_CELL,
+                      linespacing=CELL_LINESPACING)
+            if hatch[i, j]:
+                # keep the hatch off the digits with a thin halo of the cell's
+                # own fill around each glyph, not a box: a box big enough for
+                # this font would cover most of the hatch. The halo is its own
+                # text object (drawn as a path), so the value stays editable text.
+                # One wide stroke leaves pinholes where neighbouring glyphs'
+                # outlines overlap with opposite winding; strokes of three
+                # widths put their holes in different places and cover them.
+                ax.text(j, i, txt, color=rgb, zorder=2.5, path_effects=[
+                    patheffects.Stroke(linewidth=w, foreground=rgb, joinstyle="round",
+                                       capstyle="round") for w in (11, 8, 5)], **kw)
+            ax.text(j, i, txt, color=col, zorder=3, **kw)
 
     ax.set_xticks(range(len(amps)))
     ax.set_xticklabels([f"{a:g}°" for a in amps])
     ax.set_yticks(range(len(freqs)))
     ax.set_yticklabels([f"{f:g}" for f in freqs])
-    ax.tick_params(labelsize=FS_TEXT)
+    ax.tick_params(labelsize=FS_TICK)
     ax.set_xlabel("Commanded amplitude", fontsize=FS_TEXT, labelpad=2)
     ax.set_ylabel("Commanded frequency (Hz)", fontsize=FS_TEXT, labelpad=2)
     # Note above the title, both on the page rather than the axes, at the
@@ -202,14 +223,19 @@ def heatmap(df, value_col, sem_col, title, cbar_label, note, path,
     # The colourbar label sits at the page edge, so wide tick labels push it
     # off; a fractional scale passes coarser ticks.
     cb = fig.colorbar(im, cax=fig.add_axes(_fig_rect(CBAR_BOX)), ticks=cbar_ticks)
-    cb.set_label(cbar_label, fontsize=FS_TEXT, labelpad=7 if wide else 1)
+    # labelpad is not measured from these tick labels on this fixed page, so it
+    # grows with their font size
+    cb.set_label(cbar_label, fontsize=FS_TEXT,
+                 labelpad=(7 if wide else 1) + 2.2 * (FS_TICK - FS_TEXT))
     cb.outline.set_visible(False)
-    cb.ax.tick_params(length=4, width=0.8, labelsize=FS_TEXT)
+    cb.ax.tick_params(length=4, width=0.8, labelsize=FS_TICK)
 
     stem = os.path.splitext(path)[0]
     for ext in ("svg", "png"):
+        # larger tick labels than the reference page allows for: crop to fit
         fig.savefig(f"{stem}.{ext}", dpi=150,
-                    **({"bbox_inches": "tight", "pad_inches": 0.08} if wide else {}))
+                    **({"bbox_inches": "tight", "pad_inches": 0.08}
+                       if wide or FS_TICK > FS_TEXT else {}))
     # A bare copy for figure assembly: only the cells, their values, the axes
     # and the colourbar ticks -- no title, method notes or colourbar label.
     # Cropped to what is left, since the notes' band would otherwise stay empty.
@@ -624,7 +650,7 @@ def n_robots(root):
 
 
 def main():
-    global Q_LAG_S, Q_T0_S, SCALE_Q, SCALE_L, SCALE_M, N_ROBOTS, LAST_TXT
+    global Q_LAG_S, Q_T0_S, SCALE_Q, SCALE_L, SCALE_M, N_ROBOTS, LAST_TXT, ANNOTATE
     import argparse
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", nargs="?", default=os.path.join("datafile", "1014_sweep"))
@@ -644,7 +670,13 @@ def main():
     ap.add_argument("--scale-largest", nargs=2, type=float, default=SCALE_LARGEST)
     ap.add_argument("--scale-mean", nargs=2, type=float, default=SCALE_MEAN)
     ap.add_argument("--scale-q", nargs=2, type=float, default=SCALE_Q30)
+    ap.add_argument("--annotate", nargs="+", metavar="AMP:FREQ", default=None,
+                    help="write value + SEM only in these cells, e.g. 15:3 45:2 90:1; "
+                         "'none' for no values at all (default: every measured cell)")
     args = ap.parse_args()
+    if args.annotate:
+        ANNOTATE = {tuple(float(v) for v in c.split(":")) for c in args.annotate
+                    if c.lower() != "none"}
     root = args.root
     Q_LAG_S = args.q_lag
     Q_T0_S = args.q_t0

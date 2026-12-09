@@ -13,7 +13,8 @@ This module owns three things that used to be inlined in simulation.py:
 Command encoding (unchanged, see config.py)
 -------------------------------------------
     signed 3-digit integer +/-XYZ
-        X (hundreds, 0-8) : initial phase  -- 0 = random, 1-8 from PHASE_TABLE
+        X (hundreds, 0-9) : initial phase  -- 0 = random, 1-8 from PHASE_TABLE,
+                            9 = random, and re-drawn at every runtime switch
         Y (tens,     1-6) : amplitude      -- AMPLI_TABLE index
         Z (units,    1-9) : frequency      -- FREQ_TABLE index
         sign (+)          : both joints in phase
@@ -86,6 +87,42 @@ That costs a pause of less than one new period, but the phase is still locked.
 
 As in "zero_phase", the X digit of a runtime command is ignored: the phase
 always comes from the robot's home clock.
+
+Re-drawing the phase  (X = 9, any switch mode)
+----------------------------------------------
+X = 0-8 at runtime keep the robot's phase, so a synchronised swarm stays
+synchronised whatever it switches to. X = 9 is the one way to change that: a
+runtime 9YZ (e.g. 934, -952) runs gait YZ and gives the robot a new, random
+home clock, home_tau ~ U[0, 2 s). 2 s is a common period of every FREQ_TABLE
+frequency (all are multiples of 0.5 Hz), so the phase is uniform for whatever
+gait the robot runs later, too. From then on it is an ordinary phase_locked
+robot on that clock.
+
+The switch lands at the old gait's next rising crossing; the arms then wait
+at 0 until the new clock's first rising crossing (the same hold as the
+fallback above), so the commanded angle stays continuous and the pause is
+less than one new period. In "immediate" mode the new phase applies at once.
+
+The draw comes from the controller's own random.Random (RUNTIME_GAIT_REPHASE_
+SEED), never the global `random`, so runs without a 9YZ are unchanged. It is
+drawn when the request is made; a request that replaces a pending 9YZ drops
+that draw. The command stays 9YZ in GaitState.command, so a strategy that
+wants 9YZ does not ask again on every tick. As a start-up command, 9YZ is
+the same as 0YZ (a random initial phase).
+
+Re-synchronising  (X = 1-8 on a re-drawn robot; not in "immediate" mode)
+-----------------------------------------------------------------------
+A robot whose clock was re-drawn by a 9YZ (GaitState.rephased) goes back to
+a table phase when it is next sent a command with X = 1-8: its home clock
+becomes the one it would have had if it had started with phase slot X on its
+own start-up gait, home_tau = -PHASE_TABLE[X-1] / omega_start. When X is the
+robot's start-up slot -- 834 in a run that started on 834 -- that is exactly
+its original clock, so it is back in step with the robots that were never
+re-drawn, for every gait it runs afterwards. The switch is scheduled like a
+9YZ one (old crossing, then a pause < 1 period at 0) and clears `rephased`.
+X = 0 keeps the re-drawn clock. Robots never re-drawn are not affected: for
+them X is ignored exactly as before, so no existing run changes. "immediate"
+mode already uses X as an absolute phase and is left as it is.
 """
 
 import importlib
@@ -115,6 +152,18 @@ _DEFAULT_AMPLI   = math.pi / 4
 _LOCK_SEARCH_S = 4.0     # > 2 s, the longest common period of FREQ_TABLE
 _LOCK_TOL      = 1e-6
 
+# X = 9: new home clocks are drawn uniformly over a common period of every
+# FREQ_TABLE frequency, so the phase is uniform for each of them.
+_REPHASE_SPAN_S = 2.0
+assert all(abs(_REPHASE_SPAN_S * f - round(_REPHASE_SPAN_S * f)) < 1e-9
+           for f in FREQ_TABLE), "a FREQ_TABLE period does not divide _REPHASE_SPAN_S"
+REPHASE_DIGIT = 9
+
+
+def is_rephase(cmd) -> bool:
+    """True for a 9YZ command (re-draw the phase at the switch)."""
+    return abs(int(cmd)) // 100 == REPHASE_DIGIT
+
 
 def _next_rising_crossing(omega, phase, t):
     """First t' >= t with omega*t' + phase == 2*pi*k (rising zero crossing of sin)."""
@@ -141,17 +190,18 @@ def decode_command(cmd: int) -> dict:
     """
     Decode a command integer into its parameters.
 
-    phase_rad is None when x == 0 ("randomise at apply time").  Digit handling
-    is byte-for-byte the one that used to live in run_trial: an out-of-range
-    Y or Z falls back to the defaults above, while an out-of-range X (9) is an
-    IndexError, exactly as before.
+    phase_rad is None when x is 0 or 9 ("randomise at apply time").  Digit
+    handling is otherwise the one that used to live in run_trial: an
+    out-of-range Y or Z falls back to the defaults above, while an X above 9
+    (a 4-digit command) is an IndexError.
     """
     sign, x, y, z = split_command(cmd)
     freq_hz   = FREQ_TABLE[z - 1]  if 1 <= z <= 9 else _DEFAULT_FREQ_HZ
     ampli_rad = AMPLI_TABLE[y - 1] if 1 <= y <= 6 else _DEFAULT_AMPLI
-    phase_rad = None if x == 0 else PHASE_TABLE[x - 1]
+    phase_rad = None if x in (0, REPHASE_DIGIT) else PHASE_TABLE[x - 1]
     return {
         "phase_slot": x,
+        "rephase":    x == REPHASE_DIGIT,
         "ampli_slot": y,
         "freq_slot":  z,
         "antiphase":  sign < 0,
@@ -222,8 +272,8 @@ def validate_command(cmd) -> int:
         raise ValueError(f"{cmd} has more than 3 digits (expected +/-XYZ)")
     sign, x, y, z = split_command(cmd)
     bad = []
-    if not 0 <= x <= 8:
-        bad.append(f"phase digit X={x} (expected 0-8, 0=random)")
+    if not 0 <= x <= 9:
+        bad.append(f"phase digit X={x} (expected 0-9: 0=random, 9=re-draw at switch)")
     if not 1 <= y <= 6:
         bad.append(f"amplitude digit Y={y} (expected 1-6)")
     if not 1 <= z <= 9:
@@ -344,7 +394,7 @@ def format_command(cmd) -> str:
     if cmd is None:
         return "none"
     d = decode_command(cmd)
-    ph = ("random" if d["phase_rad"] is None
+    ph = ("re-drawn" if d["rephase"] else "random" if d["phase_rad"] is None
           else f"{math.degrees(d['phase_rad']):.0f}deg")
     return (f"{cmd:+d} (f={d['freq_hz']}Hz A={d['ampli_deg']:.0f}deg "
             f"phase={ph}{', antiphase' if d['antiphase'] else ''})")
@@ -381,7 +431,7 @@ class GaitState:
                  "phase1", "phase2", "antiphase", "applied_t",
                  "pending_cmd", "pending_t_cross", "pending_requested_t",
                  "pending_hold_until", "hold_until", "home_tau",
-                 "history")
+                 "pending_home_tau", "rephased", "history")
 
     def __init__(self, robot_id: int):
         self.robot_id  = robot_id
@@ -402,6 +452,8 @@ class GaitState:
         self.pending_hold_until  = None   # fallback: hold arms at 0 until this time after switching
         self.hold_until          = None   # set while that hold is in progress
         self.home_tau            = 0.0    # this robot's home clock: its cycles start at home_tau + n/f
+        self.pending_home_tau    = None   # 9YZ / re-sync: the new home clock, adopted when the switch lands
+        self.rephased            = False  # clock re-drawn by a 9YZ (an X = 1-8 command re-syncs it)
 
         self.history = []          # [(t_applied, old_cmd, new_cmd), ...]
 
@@ -458,7 +510,9 @@ def apply_command(sm, state: GaitState, cmd: int, t: float = 0.0,
             u_new = 0.0
         ph1 = u_new - (freq_hz * 2 * math.pi) * t
     else:
-        ph1 = random.random() * 2 * math.pi if x == 0 else PHASE_TABLE[x - 1]
+        # 9YZ only reaches here at start-up, where it means the same as 0YZ
+        ph1 = (random.random() * 2 * math.pi if x in (0, REPHASE_DIGIT)
+               else PHASE_TABLE[x - 1])
     ph2 = ph1 + math.pi if sign < 0 else ph1
 
     sm.omega1 = freq_hz * 2 * math.pi
@@ -563,11 +617,20 @@ class GaitController:
 
     def __init__(self, smarticles, commands, warmup_steps=0,
                  phase_color_fn=None, switch_mode="zero_phase",
-                 callback=None, center=(0.0, 0.0), ctx=None, verbose=False):
+                 callback=None, center=(0.0, 0.0), ctx=None, verbose=False,
+                 rephase_seed=None):
         self.smarticles  = smarticles
         self.switch_mode = switch_mode
         self.callback    = callback
         self.verbose     = bool(verbose)
+        self.phase_color_fn = phase_color_fn
+        # 9YZ draws. A private generator, so the global `random` stream (the
+        # initial random phases, spawn jitter, ...) is untouched; an unset
+        # seed comes from the OS, not from `random`.
+        if rephase_seed is None:
+            rephase_seed = random.SystemRandom().getrandbits(32)
+        self.rephase_seed = int(rephase_seed)
+        self._rephase_rng = random.Random(self.rephase_seed)
         self.cx, self.cy = float(center[0]), float(center[1])
         self.ctx         = {} if ctx is None else ctx
 
@@ -680,8 +743,17 @@ class GaitController:
         sm = self.smarticles[rid]
         st = self.states[rid]
         hold_until = None
+        new_tau = None
 
-        if self.switch_mode == "immediate":
+        x = split_command(cmd)[1]
+        if is_rephase(cmd):
+            new_tau = self._draw_home_tau()
+            t_cross, hold_until = self._rephase_switch_time(sm, cmd, new_tau, t)
+        elif (1 <= x <= 8 and self.switch_mode != "immediate"
+              and self._is_rephased(st)):
+            new_tau = self._table_home_tau(st, x)
+            t_cross, hold_until = self._rephase_switch_time(sm, cmd, new_tau, t)
+        elif self.switch_mode == "immediate":
             t_cross = t
         elif self.switch_mode == "phase_locked":
             t_cross, hold_until = self._locked_switch_time(sm, st, cmd, t)
@@ -700,9 +772,57 @@ class GaitController:
         st.pending_t_cross     = t_cross
         st.pending_requested_t = t
         st.pending_hold_until  = hold_until
+        st.pending_home_tau    = new_tau
         self._pending.add(rid)
         self.has_pending = True
         return True
+
+    def _draw_home_tau(self):
+        """A new home clock for a 9YZ switch, uniform over _REPHASE_SPAN_S."""
+        rng = getattr(self, "_rephase_rng", None)
+        if rng is None:          # a controller pickled before 9YZ existed
+            self.rephase_seed = random.SystemRandom().getrandbits(32)
+            rng = self._rephase_rng = random.Random(self.rephase_seed)
+        return rng.random() * _REPHASE_SPAN_S
+
+    @staticmethod
+    def _is_rephased(st):
+        """
+        st.rephased; for a state pickled before that flag existed, read it off
+        the history instead: the clock is re-drawn if a 9YZ ever landed.
+        """
+        try:
+            return st.rephased
+        except AttributeError:
+            return any(is_rephase(new) for _t, _old, new in st.history)
+
+    @staticmethod
+    def _table_home_tau(st, x):
+        """
+        Re-sync: the home clock robot `st` would have had if it had started
+        with phase slot x on its start-up gait (the first entry of its
+        history, which a re-drawn robot always has).
+        """
+        start_cmd = st.history[0][1] if st.history else st.command
+        w0 = decode_command(start_cmd)["freq_hz"] * _TWO_PI
+        return -PHASE_TABLE[x - 1] / w0 if w0 > 0.0 else 0.0
+
+    def _rephase_switch_time(self, sm, cmd, new_tau, t):
+        """
+        9YZ scheduling: return (t_cross, hold_until). The switch lands at the
+        current oscillator's next rising crossing (now, in "immediate" mode);
+        the arms are then held at 0 until the new clock's first rising
+        crossing, unless that is the same instant.
+        """
+        if self.switch_mode == "immediate":
+            return t, None
+        w_new = decode_command(cmd)["freq_hz"] * _TWO_PI
+        w_old = sm.omega1
+        if w_old <= 0.0 or w_new <= 0.0:
+            return t, None
+        t0   = _next_rising_crossing(w_old, sm.phase1, t)
+        hold = _next_rising_crossing(w_new, -w_new * new_tau, t0)
+        return t0, (hold if hold - t0 > 1e-9 else None)
 
     def _locked_switch_time(self, sm, st, cmd, t):
         """
@@ -763,7 +883,18 @@ class GaitController:
             old_cmd = st.command
             req_t   = st.pending_requested_t
             sm = self.smarticles[rid]
-            apply_command(sm, st, st.pending_cmd, t=t, mode=self.switch_mode)
+            new_tau = getattr(st, "pending_home_tau", None)
+            if new_tau is None:
+                apply_command(sm, st, st.pending_cmd, t=t, mode=self.switch_mode)
+            else:
+                # 9YZ or re-sync: adopt the new home clock, take the phase from it
+                st.home_tau = new_tau
+                st.rephased = is_rephase(st.pending_cmd)
+                apply_command(sm, st, st.pending_cmd, t=t, mode="phase_locked")
+                fn = getattr(self, "phase_color_fn", None)
+                if fn is not None:
+                    sm.phase_marker_color = fn(st.phase1)
+            st.pending_home_tau = None
             # apply_command restored the amplitude, which ends any hold in progress
             if rid in self._holding:
                 self._holding.discard(rid)
